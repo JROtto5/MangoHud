@@ -20,7 +20,7 @@ float frametime;
 logData currentLogData = {};
 std::shared_ptr<Logger> logger;
 ofstream output_file;
-std::thread log_thread;
+static thread_local bool on_log_thread = false;
 
 string exec(string command) {
 #ifndef _WIN32
@@ -255,8 +255,26 @@ Logger::Logger(const overlay_params* in_params)
   SPDLOG_DEBUG("Logger constructed!");
 }
 
+Logger::~Logger() {
+  // A config reload replaces the Logger, so its worker must be gone first.
+  request_stop();
+  if (m_log_thread.joinable()) m_log_thread.join();
+}
+
+bool Logger::request_stop() {
+  {
+    std::lock_guard<std::mutex> lck(m_values_valid_mtx);
+    if (!m_logging_on) return false;
+    m_logging_on = false;
+  }
+  m_values_valid_cv.notify_all();
+  return true;
+}
+
 void Logger::start_logging() {
   if(m_logging_on) return;
+  // The previous worker may have stopped itself after log_duration.
+  if (m_log_thread.joinable()) m_log_thread.join();
   m_values_valid = false;
   m_logging_on = true;
   m_log_start = Clock::now();
@@ -269,18 +287,18 @@ void Logger::start_logging() {
   m_log_files.emplace_back(output_folder + "/" + program + "_" + get_log_suffix());
 
   if(log_interval != 0){
-    std::thread log_thread(&Logger::logging, this);
+    m_log_thread = std::thread(&Logger::logging, this);
     // "mangohud-logging" wouldn't fit in the 15 byte limit
-    pthread_setname_np(log_thread.native_handle(), "mangohud-log");
-    log_thread.detach();
+    pthread_setname_np(m_log_thread.native_handle(), "mangohud-log");
   }
 }
 
 void Logger::stop_logging() {
-  if(!m_logging_on) return;
-  m_logging_on = false;
+  if (!request_stop()) return;
   m_log_end = Clock::now();
-  if (log_thread.joinable()) log_thread.join();
+  // The worker calls this itself when log_duration ends and can't join itself;
+  // the next start_logging() or the destructor joins it.
+  if (!on_log_thread && m_log_thread.joinable()) m_log_thread.join();
 
   calculate_benchmark_data();
   try {
@@ -305,12 +323,14 @@ void Logger::stop_logging() {
 }
 
 void Logger::logging(){
+  on_log_thread = true;
   wait_until_data_valid();
   while (is_active()){
       try_log();
-      this_thread::sleep_for(std::chrono::milliseconds(log_interval));
+      std::unique_lock<std::mutex> lck(m_values_valid_mtx);
+      m_values_valid_cv.wait_for(lck, std::chrono::milliseconds(log_interval),
+                                 [this]{ return !m_logging_on; });
   }
-  clear_log_data();
 }
 
 void Logger::try_log() {
@@ -332,7 +352,7 @@ void Logger::try_log() {
 
 void Logger::wait_until_data_valid() {
   std::unique_lock<std::mutex> lck(m_values_valid_mtx);
-  while(! m_values_valid) m_values_valid_cv.wait(lck);
+  while(!m_values_valid && m_logging_on) m_values_valid_cv.wait(lck);
 }
 
 void Logger::notify_data_valid() {

@@ -8,6 +8,8 @@
 #include <chrono>
 #include <thread>
 #include <condition_variable>
+#include <atomic>
+#include <mutex>
 
 #include "timing.hpp"
 
@@ -36,6 +38,7 @@ struct logData{
 class Logger {
 public:
   Logger(const overlay_params* in_params);
+  ~Logger();
 
   void start_logging();
   void stop_logging();
@@ -65,11 +68,14 @@ public:
   bool autostart_init = false;
 
 private:
+  bool request_stop();
+
   std::vector<logData> m_log_array;
   std::vector<std::string> m_log_files;
   Clock::time_point m_log_start;
   Clock::time_point m_log_end;
-  bool m_logging_on;
+  std::atomic<bool> m_logging_on;
+  std::thread m_log_thread;
 
   std::mutex m_values_valid_mtx;
   std::condition_variable m_values_valid_cv;
